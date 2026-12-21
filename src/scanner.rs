@@ -153,44 +153,162 @@ impl Engine {
     pub fn rescan_single(
         ip: String,
         ports: Vec<u16>,
+        concurrency: usize,
         cfg: ScanConfig,
         ifaces: Vec<InterfaceInfo>,
+        cancel: Arc<AtomicBool>,
         tx: mpsc::Sender<ScanEvent>,
         waker: Waker,
     ) {
         thread::spawn(move || {
+            let started = Instant::now();
+            let total_ports = ports.len();
+            let emit_progress = |phase: ScanPhase, scanned: usize, open: usize, msg: String| {
+                let _ = tx.send(ScanEvent::Progress(ScanProgress {
+                    phase,
+                    total_hosts: 1,
+                    scanned_hosts: 1,
+                    alive_hosts: 1,
+                    total_ports,
+                    scanned_ports: scanned,
+                    open_ports: open,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    message: msg,
+                }));
+                waker.wake();
+            };
+
             let arp = network::read_arp_table();
             let (mut host, ttl) = discover_one(&ip, &cfg, &ifaces, &arp, None);
             if host.alive {
                 enrich_hostname(&mut host, &cfg);
                 if !ports.is_empty() {
                     let pt = Duration::from_millis(cfg.port_timeout_ms.max(120));
-                    let mut open_ports = Vec::new();
-                    for &p in &ports {
-                        if let Some(rtt) = network::dial_tcp(&ip, p, pt) {
-                            open_ports.push(PortResult {
-                                port: p,
-                                protocol: "tcp".into(),
-                                service: probe::service_name(p, "tcp").into(),
-                                state: "open".into(),
-                                latency_ms: rtt,
-                                ..Default::default()
-                            });
+                    let workers = concurrency.clamp(1, 1024).min(total_ports);
+                    let step = (total_ports / 100).clamp(1, 64);
+                    emit_progress(
+                        ScanPhase::Ports,
+                        0,
+                        0,
+                        format!("扫描 {ip} 端口：0/{total_ports}（0%）· {workers} 线程"),
+                    );
+                    let open_ports = if workers <= 1 {
+                        let mut list = Vec::new();
+                        for (i, &p) in ports.iter().enumerate() {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if let Some(rtt) = network::dial_tcp(&ip, p, pt) {
+                                list.push(PortResult {
+                                    port: p,
+                                    protocol: "tcp".into(),
+                                    service: probe::service_name(p, "tcp").into(),
+                                    state: "open".into(),
+                                    latency_ms: rtt,
+                                    ..Default::default()
+                                });
+                            }
+                            let cur = i + 1;
+                            if cur == total_ports || cur % step == 0 {
+                                let op = list.len();
+                                let pct = (cur * 100) / total_ports;
+                                emit_progress(
+                                    ScanPhase::Ports,
+                                    cur,
+                                    op,
+                                    format!("扫描 {ip} 端口：{cur}/{total_ports}（{pct}%）· 发现 {op} 个开放端口"),
+                                );
+                            }
                         }
-                    }
+                        list
+                    } else {
+                        let ports_arc = Arc::new(ports);
+                        let idx = Arc::new(AtomicUsize::new(0));
+                        let done = Arc::new(AtomicUsize::new(0));
+                        let open_cnt = Arc::new(AtomicUsize::new(0));
+                        let found = Arc::new(Mutex::new(Vec::<PortResult>::new()));
+                        let mut handles = Vec::with_capacity(workers);
+                        for _ in 0..workers {
+                            let ports_c = Arc::clone(&ports_arc);
+                            let idx_c = Arc::clone(&idx);
+                            let done_c = Arc::clone(&done);
+                            let open_c = Arc::clone(&open_cnt);
+                            let found_c = Arc::clone(&found);
+                            let ip_c = ip.clone();
+                            let cancel_c = Arc::clone(&cancel);
+                            let tx_c = tx.clone();
+                            let waker_c = waker.clone();
+                            handles.push(thread::spawn(move || loop {
+                                if cancel_c.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let i = idx_c.fetch_add(1, Ordering::Relaxed);
+                                if i >= ports_c.len() {
+                                    break;
+                                }
+                                let p = ports_c[i];
+                                if let Some(rtt) = network::dial_tcp(&ip_c, p, pt) {
+                                    if let Ok(mut g) = found_c.lock() {
+                                        g.push(PortResult {
+                                            port: p,
+                                            protocol: "tcp".into(),
+                                            service: probe::service_name(p, "tcp").into(),
+                                            state: "open".into(),
+                                            latency_ms: rtt,
+                                            ..Default::default()
+                                        });
+                                    }
+                                    open_c.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let cur = done_c.fetch_add(1, Ordering::Relaxed) + 1;
+                                if cur == total_ports || cur % step == 0 {
+                                    let op = open_c.load(Ordering::Relaxed);
+                                    let pct = (cur * 100) / total_ports;
+                                    let _ = tx_c.send(ScanEvent::Progress(ScanProgress {
+                                        phase: ScanPhase::Ports,
+                                        total_hosts: 1,
+                                        scanned_hosts: 1,
+                                        alive_hosts: 1,
+                                        total_ports,
+                                        scanned_ports: cur,
+                                        open_ports: op,
+                                        elapsed_ms: started.elapsed().as_millis() as u64,
+                                        message: format!(
+                                            "扫描 {ip_c} 端口：{cur}/{total_ports}（{pct}%）· 发现 {op} 个开放端口"
+                                        ),
+                                    }));
+                                    waker_c.wake();
+                                }
+                            }));
+                        }
+                        for h in handles {
+                            let _ = h.join();
+                        }
+                        found.lock().map(|g| g.clone()).unwrap_or_default()
+                    };
+                    let mut open_ports = open_ports;
                     open_ports.sort_by_key(|r| (r.port, r.protocol.clone()));
                     host.ports = open_ports;
                 }
-                if cfg.enable_udp {
+                if cfg.enable_udp && !cancel.load(Ordering::Relaxed) {
                     let udp = probe::probe_common_udp(
                         &ip,
                         Duration::from_millis(cfg.port_timeout_ms.max(250)),
                     );
                     merge_ports(&mut host.ports, udp);
                 }
-                if cfg.enable_banner {
+                if cfg.enable_banner && !host.ports.is_empty() && !cancel.load(Ordering::Relaxed) {
+                    emit_progress(
+                        ScanPhase::Banner,
+                        total_ports,
+                        host.ports.len(),
+                        format!("正在识别 {ip} 服务指纹（{} 个开放端口）…", host.ports.len()),
+                    );
                     let fp_t = Duration::from_millis(cfg.port_timeout_ms + 300);
                     for pr in &mut host.ports {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
                         if pr.protocol == "tcp" {
                             probe::fingerprint_tcp(&ip, pr, fp_t);
                         }

@@ -15,40 +15,8 @@ pub fn build_sidebar(app: &mut IpScanApp, ui: &mut Ui<'_>, pal: Palette, top_ins
         .h_fill()
         .bg(pal.sidebar_bg)
         .children(|ui| {
-            // Brand header (drag region for integrated title bar)
-            ui.row()
-                .w_fill()
-                .pt(14.0 + top_inset)
-                .pb(12)
-                .px(14)
-                .gap(10)
-                .items_center()
-                .drag_window()
-                .children(|ui| {
-                    if let Some(bmp) = app.logo.as_ref() {
-                        ui.image(bmp).w(34).h(34);
-                    } else {
-                        ui.row()
-                            .w(34)
-                            .h(34)
-                            .rounded(9)
-                            .bg(pal.accent)
-                            .items_center()
-                            .justify_center()
-                            .children(|ui| {
-                                ui.icon(IconName::Wifi).size(18).text_color(cpui::Color::hex(0xFFFFFF));
-                            });
-                    }
-                    ui.column().gap(1).children(|ui| {
-                        ui.text("IPScan")
-                            .text_size(15)
-                            .font_semibold()
-                            .text_color(pal.text_primary);
-                        ui.text("局域网扫描工作台")
-                            .text_size(11)
-                            .text_color(pal.text_secondary);
-                    });
-                });
+            // Minimal top spacing & drag region for integrated title bar
+            ui.row().w_fill().h(10.0 + top_inset).drag_window();
 
             // Scrollable sidebar body
             ui.scroll()
@@ -159,39 +127,63 @@ pub fn build_sidebar(app: &mut IpScanApp, ui: &mut Ui<'_>, pal: Palette, top_ins
                         } else {
                             let recent: Vec<_> = app.history.iter().take(4).cloned().collect();
                             let mut load_id: Option<String> = None;
+                            let mut del_snap: Option<(String, String)> = None;
                             for snap in &recent {
-                                let r = ui
-                                    .column()
+                                ui.row()
                                     .w_fill()
-                                    .px(9)
-                                    .py(6)
+                                    .items_center()
                                     .gap(2)
                                     .rounded(8)
                                     .hover(|s| s.bg(pal.subtle_bg))
-                                    .children_with_response(|ui| {
-                                        ui.text(&snap.target)
-                                            .text_size(12)
-                                            .font_medium()
-                                            .tabular_nums(true)
-                                            .text_color(pal.text_primary)
-                                            .truncate();
-                                        ui.text(format_args!(
-                                            "{} · {} 在线 / {} 端口",
-                                            format_timestamp(snap.finished_at, "short"),
-                                            snap.alive_hosts,
-                                            snap.open_ports
-                                        ))
-                                        .text_size(10.5)
-                                        .tabular_nums(true)
-                                        .text_color(pal.text_tertiary)
-                                        .truncate();
+                                    .children(|ui| {
+                                        let r = ui
+                                            .column()
+                                            .w_fill()
+                                            .min_w(0)
+                                            .px(9)
+                                            .py(6)
+                                            .gap(2)
+                                            .children_with_response(|ui| {
+                                                ui.text(&snap.target)
+                                                    .text_size(12)
+                                                    .font_medium()
+                                                    .tabular_nums(true)
+                                                    .text_color(pal.text_primary)
+                                                    .truncate();
+                                                ui.text(format_args!(
+                                                    "{} · {} 在线 / {} 端口",
+                                                    format_timestamp(snap.finished_at, "short"),
+                                                    snap.alive_hosts,
+                                                    snap.open_ports
+                                                ))
+                                                .text_size(10.5)
+                                                .tabular_nums(true)
+                                                .text_color(pal.text_tertiary)
+                                                .truncate();
+                                            });
+                                        if r.1.clicked() {
+                                            load_id = Some(snap.id.clone());
+                                        }
+                                        if ui
+                                            .button("")
+                                            .icon(IconName::Trash)
+                                            .icon_only()
+                                            .ghost()
+                                            .small()
+                                            .tooltip("删除快照")
+                                            .clicked()
+                                        {
+                                            del_snap = Some((snap.id.clone(), snap.target.clone()));
+                                        }
                                     });
-                                if r.1.clicked() {
-                                    load_id = Some(snap.id.clone());
-                                }
                             }
                             if let Some(id) = load_id {
                                 app.load_snapshot(&id);
+                            }
+                            if let Some((id, label)) = del_snap {
+                                app.pending_del_snap_id = Some(id);
+                                app.pending_del_snap_label = label;
+                                app.del_snap_open_req = true;
                             }
                         }
                     });
@@ -680,6 +672,9 @@ fn build_host_table_card(
                                 .font_semibold()
                                 .tabular_nums(true)
                                 .text_color(pal.text_primary);
+                            if h.discovery_via == "LOCAL" {
+                                widgets::pill(ui, "本机", pal.accent_soft, pal.accent);
+                            }
                             match h.diff_status.as_str() {
                                 "new" => widgets::pill(ui, "新", pal.online_soft, pal.online),
                                 "changed" => widgets::pill(ui, "变", pal.warn_soft, pal.warn),
@@ -873,6 +868,9 @@ fn build_inspector_card(app: &mut IpScanApp, ui: &mut Ui<'_>, pal: Palette) {
                             .font_semibold()
                             .tabular_nums(true)
                             .text_color(pal.text_primary);
+                        if host.discovery_via == "LOCAL" {
+                            widgets::pill(ui, "本机", pal.accent_soft, pal.accent);
+                        }
                         widgets::dot(ui, if host.alive { pal.online } else { pal.offline }, 7.0);
                     });
                     let sub = if !host.hostname.is_empty() {
@@ -956,7 +954,18 @@ fn build_inspector_card(app: &mut IpScanApp, ui: &mut Ui<'_>, pal: Palette) {
                 // Grouped metadata section
                 inspector_section(ui, pal, "设备信息", |ui| {
                     meta_row(ui, pal, "主机名", if host.hostname.is_empty() { "—" } else { &host.hostname });
-                    meta_row(ui, pal, "发现方式", if host.discovery_via.is_empty() { "—" } else { &host.discovery_via });
+                    meta_row(
+                        ui,
+                        pal,
+                        "发现方式",
+                        if host.discovery_via == "LOCAL" {
+                            "LOCAL (本机)"
+                        } else if host.discovery_via.is_empty() {
+                            "—"
+                        } else {
+                            &host.discovery_via
+                        },
+                    );
                     meta_row(
                         ui,
                         pal,
@@ -1018,11 +1027,7 @@ fn build_inspector_card(app: &mut IpScanApp, ui: &mut Ui<'_>, pal: Palette) {
                             .disabled(host.mac.is_empty())
                             .clicked()
                         {
-                            let bc = crate::network::broadcast_for_ip(&host.ip, &app.ifaces);
-                            match actions::send_wol(&host.mac, &bc, app.cfg.wol_port) {
-                                Ok(()) => app.toast(format!("已发送 WOL → {}", host.mac), Tone::Success),
-                                Err(e) => app.toast(e, Tone::Danger),
-                            }
+                            app.open_port_modal("wol", &host.ip);
                         }
                         if ui.button("复制 IP").small().clicked() {
                             app.copy(host.ip.clone(), format!("已复制 {}", host.ip));
@@ -1075,11 +1080,22 @@ fn build_inspector_card(app: &mut IpScanApp, ui: &mut Ui<'_>, pal: Palette) {
                 );
 
                 // Open Ports & Fingerprints
-                inspector_section(
+                inspector_section_with_action(
                     ui,
                     pal,
                     &format!("开放端口与指纹 ({})", host.ports.len()),
-                    |ui| {
+                    if is_rescanning { "停止扫描" } else { "扫描端口" },
+                    is_rescanning,
+                    |app, _waker| {
+                        if is_rescanning {
+                            app.stop_rescan();
+                        } else {
+                            app.open_port_scan_modal(&host.ip);
+                        }
+                    },
+                    app,
+                    waker.clone(),
+                    |ui, _app| {
                         if host.ports.is_empty() {
                             ui.text("未发现开放端口")
                                 .text_size(12)
@@ -1110,6 +1126,23 @@ fn build_inspector_card(app: &mut IpScanApp, ui: &mut Ui<'_>, pal: Palette) {
                                                     .text_size(10.5)
                                                     .tabular_nums(true)
                                                     .text_color(pal.text_tertiary);
+                                            }
+                                            let svc_lower = p.service.to_ascii_lowercase();
+                                            let is_https = svc_lower.contains("https") || p.tls.is_some();
+                                            let is_http = is_https || svc_lower.contains("http") || p.http_code > 0;
+                                            if is_http {
+                                                let scheme = if is_https { "https" } else { "http" };
+                                                let url = format!("{scheme}://{}:{}", host.ip, p.port);
+                                                if ui
+                                                    .button("打开")
+                                                    .icon(IconName::Globe)
+                                                    .small()
+                                                    .ghost()
+                                                    .tooltip(format!("在浏览器中打开 {url}"))
+                                                    .clicked()
+                                                {
+                                                    let _ = actions::open_url(&url);
+                                                }
                                             }
                                         });
                                         if !p.product.is_empty() {
@@ -1902,7 +1935,15 @@ pub fn build_port_modal(app: &mut IpScanApp, ui: &mut Ui<'_>, pal: Palette) {
                     if ui.button("取消").outline().clicked() {
                         ui.close_dialog("port_modal");
                     }
-                    if ui.button("立即连接").primary().clicked() {
+                    if ui
+                        .button(if app.port_modal_kind == "wol" {
+                            "发送唤醒"
+                        } else {
+                            "立即连接"
+                        })
+                        .primary()
+                        .clicked()
+                    {
                         app.submit_port_modal();
                     }
                 });
@@ -1910,8 +1951,104 @@ pub fn build_port_modal(app: &mut IpScanApp, ui: &mut Ui<'_>, pal: Palette) {
         });
 }
 
+pub fn build_delete_snapshot_dialog(app: &mut IpScanApp, ui: &mut Ui<'_>) {
+    let label = app.pending_del_snap_label.clone();
+    let desc = if label.is_empty() {
+        "删除后无法恢复该扫描快照。".to_string()
+    } else {
+        format!("确定要删除「{label}」的快照记录吗？删除后无法恢复。")
+    };
+    let confirmed = ui
+        .alert_dialog("del_snapshot_confirm", "确认删除快照？")
+        .description(desc)
+        .confirm("删除")
+        .danger()
+        .confirmed();
+    if confirmed {
+        if let Some(id) = app.pending_del_snap_id.take() {
+            let _ = app.store.delete_snapshot(&id);
+            app.history = app.store.list_snapshots();
+            app.current_diff = None;
+            app.toast("已删除快照", Tone::Neutral);
+        }
+    }
+}
+
+pub fn build_port_scan_modal(app: &mut IpScanApp, ui: &mut Ui<'_>, pal: Palette) {
+    let ip = app.port_scan_ip.clone();
+    let mut opts: Vec<(String, String)> = app
+        .profiles
+        .iter()
+        .map(|p| (p.id.clone(), p.name.clone()))
+        .collect();
+    opts.push(("__custom__".into(), "自定义范围".into()));
+    let is_custom = app.port_scan_profile == "__custom__";
+    let waker = ui.waker();
+
+    ui.dialog("port_scan_modal")
+        .title(format!("扫描端口 — {ip}"))
+        .children(|ui| {
+            ui.column().w(360).gap(12).children(|ui| {
+                ui.text("仅对当前设备执行一次端口扫描，线程数不会保存到设置。")
+                    .text_size(11.5)
+                    .text_color(pal.text_secondary);
+
+                ui.column().gap(5).children(|ui| {
+                    ui.text("端口范围")
+                        .text_size(12)
+                        .font_medium()
+                        .text_color(pal.text_primary);
+                    ui.select(&mut app.port_scan_profile, &opts).w_fill();
+                });
+
+                if is_custom {
+                    ui.column().gap(5).children(|ui| {
+                        ui.text("自定义端口（支持逗号和 - 范围）")
+                            .text_size(12)
+                            .font_medium()
+                            .text_color(pal.text_primary);
+                        let submitted = ui
+                            .text_input(&mut app.port_scan_custom_ports)
+                            .placeholder("例如: 22,80,443,8000-8080")
+                            .autofocus()
+                            .w_fill()
+                            .submitted();
+                        if submitted {
+                            app.submit_port_scan_modal(waker.clone());
+                        }
+                    });
+                }
+
+                ui.column().gap(5).children(|ui| {
+                    ui.text("并发线程数（1-1024，仅本次生效）")
+                        .text_size(12)
+                        .font_medium()
+                        .text_color(pal.text_primary);
+                    let submitted = ui
+                        .text_input(&mut app.port_scan_threads)
+                        .placeholder("256")
+                        .w_fill()
+                        .submitted();
+                    if submitted {
+                        app.submit_port_scan_modal(waker.clone());
+                    }
+                });
+
+                ui.row().w_fill().pt(6).gap(8).justify_end().children(|ui| {
+                    if ui.button("取消").outline().clicked() {
+                        ui.close_dialog("port_scan_modal");
+                    }
+                    if ui.button("开始扫描").primary().clicked() {
+                        app.submit_port_scan_modal(waker.clone());
+                    }
+                });
+            });
+        });
+}
+
 pub fn build_statusbar(app: &mut IpScanApp, ui: &mut Ui<'_>, pal: Palette) {
-    let dot_color = if app.engine.is_running() {
+    let is_rescanning = !app.rescanning_ip.is_empty();
+    let dot_color = if app.engine.is_running() || is_rescanning {
         pal.accent
     } else if app.all_hosts.is_empty() {
         pal.offline
@@ -1933,6 +2070,16 @@ pub fn build_statusbar(app: &mut IpScanApp, ui: &mut Ui<'_>, pal: Palette) {
                 .text_size(11.5)
                 .text_color(pal.text_secondary)
                 .truncate();
+            if is_rescanning && app.progress.total_ports > 0 {
+                let frac = (app.progress.scanned_ports as f64 / app.progress.total_ports as f64)
+                    .clamp(0.0, 1.0);
+                ui.progress(frac).w(120);
+            }
+            if is_rescanning {
+                if ui.button("停止").small().outline().clicked() {
+                    app.stop_rescan();
+                }
+            }
             ui.spacer();
             ui.text(format_args!(
                 "并发 {} · 端口超时 {}ms · CPUI 0.4.3 纯 CPU 渲染",

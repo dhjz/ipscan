@@ -46,5 +46,5 @@ fn main() -> Result<(), cpui::Error> {
         options = options.icon(bmp);
     }
 
-    cpui::run_in_background(options, app)
+    cpui::run(options, app)
 }

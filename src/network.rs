@@ -303,7 +303,17 @@ pub fn reverse_dns(ip: &str) -> String {
         .trim()
         .trim_end_matches('.')
         .to_string();
-    if s == ip { String::new() } else { s }
+    let lower = s.to_ascii_lowercase();
+    if s == ip
+        || matches!(
+            lower.as_str(),
+            "" | "bogon" | "localhost" | "localhost.localdomain" | "unknown" | "invalid" | "none" | "null"
+        )
+    {
+        String::new()
+    } else {
+        s
+    }
 }
 
 #[cfg(not(windows))]

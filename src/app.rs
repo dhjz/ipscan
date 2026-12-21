@@ -10,9 +10,11 @@ use crate::scanner::{Engine, PingMonitor, ScanEvent};
 use crate::store::{self, Store};
 use crate::theme::Palette;
 use crate::views;
-use cpui::{App, AppControl, Appearance, Bitmap, Sort, SortDirection, Tone, Ui, Waker, Window};
+use cpui::{App, AppControl, Appearance, Sort, SortDirection, Tone, Ui, Waker, Window};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +68,6 @@ impl ThemeMode {
 
 pub struct IpScanApp {
     pub store: Store,
-    pub logo: Option<Bitmap>,
     pub cfg: ScanConfig,
     pub theme_mode: ThemeMode,
     pub appearance_dirty: bool,
@@ -154,6 +155,21 @@ pub struct IpScanApp {
     pub port_modal_user: String,
     pub port_modal_default: u16,
 
+    // Delete snapshot confirmation modal
+    pub del_snap_open_req: bool,
+    pub pending_del_snap_id: Option<String>,
+    pub pending_del_snap_label: String,
+
+    // Single-host port scan modal (one-off, not persisted)
+    pub port_scan_open_req: bool,
+    pub port_scan_close_req: bool,
+    pub port_scan_ip: String,
+    pub port_scan_profile: String,
+    pub port_scan_custom_ports: String,
+    pub port_scan_threads: String,
+    pub rescan_cancel: Option<Arc<AtomicBool>>,
+    pub rescan_canceled: bool,
+
     // Pending UI actions
     pub pending_toasts: Vec<(String, Tone)>,
     pub pending_copy: Option<String>,
@@ -179,7 +195,6 @@ impl IpScanApp {
         let ifaces = network::list_interfaces();
         let (scan_tx, scan_rx) = mpsc::channel();
         let (ping_tx, ping_rx) = mpsc::channel();
-        let logo = Bitmap::from_png(crate::APP_ICON_PNG).ok();
 
         let selected_iface_cidr = ifaces.first().map(|i| i.cidr.clone()).unwrap_or_default();
         let target_input = if !cfg.last_target.is_empty() {
@@ -207,7 +222,6 @@ impl IpScanApp {
 
         let mut app = Self {
             store,
-            logo,
             set_concurrency: cfg.concurrency as u32,
             set_port_timeout: cfg.port_timeout_ms as u32,
             set_host_timeout: cfg.host_timeout_ms as u32,
@@ -274,6 +288,17 @@ impl IpScanApp {
             port_modal_value: String::new(),
             port_modal_user: String::new(),
             port_modal_default: 80,
+            del_snap_open_req: false,
+            pending_del_snap_id: None,
+            pending_del_snap_label: String::new(),
+            port_scan_open_req: false,
+            port_scan_close_req: false,
+            port_scan_ip: String::new(),
+            port_scan_profile: "top30".into(),
+            port_scan_custom_ports: String::new(),
+            port_scan_threads: "256".into(),
+            rescan_cancel: None,
+            rescan_canceled: false,
             pending_toasts: Vec::new(),
             pending_copy: None,
             allow_quit: false,
@@ -420,16 +445,95 @@ impl IpScanApp {
         }
     }
 
+    pub fn stop_rescan(&mut self) {
+        if let Some(flag) = &self.rescan_cancel {
+            flag.store(true, Ordering::Relaxed);
+            self.rescan_canceled = true;
+            self.status_msg = format!("正在停止扫描 {} …", self.rescanning_ip);
+        }
+    }
+
     pub fn rescan_host(&mut self, ip: &str, waker: Waker) {
         let spec = self.effective_ports_spec();
         let ports = probe::parse_ports(&spec).unwrap_or_default();
+        let threads = self.cfg.concurrency.clamp(1, 1024);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.rescan_cancel = Some(Arc::clone(&cancel));
+        self.rescan_canceled = false;
         self.rescanning_ip = ip.to_string();
         self.status_msg = format!("正在复扫 {ip} …");
         Engine::rescan_single(
             ip.to_string(),
             ports,
+            threads,
             self.cfg.clone(),
             self.ifaces.clone(),
+            cancel,
+            self.scan_tx.clone(),
+            waker,
+        );
+    }
+
+    pub fn open_port_scan_modal(&mut self, ip: &str) {
+        self.port_scan_ip = ip.to_string();
+        if self.port_scan_profile.is_empty() {
+            self.port_scan_profile = if !self.selected_profile_id.is_empty() {
+                self.selected_profile_id.clone()
+            } else {
+                "top30".into()
+            };
+        }
+        if self.port_scan_threads.trim().is_empty() {
+            self.port_scan_threads = "256".into();
+        }
+        self.port_scan_open_req = true;
+    }
+
+    pub fn submit_port_scan_modal(&mut self, waker: Waker) {
+        let spec = if self.port_scan_profile == "__custom__" {
+            self.port_scan_custom_ports.trim().to_string()
+        } else {
+            self.profiles
+                .iter()
+                .find(|p| p.id == self.port_scan_profile)
+                .map(|p| p.ports.clone())
+                .unwrap_or_default()
+        };
+        let ports = match probe::parse_ports(&spec) {
+            Ok(list) if !list.is_empty() => list,
+            Ok(_) => {
+                self.toast("请输入有效的端口范围（例如 22,80,8000-8080）", Tone::Warning);
+                return;
+            }
+            Err(e) => {
+                self.toast(format!("端口格式错误: {e}"), Tone::Warning);
+                return;
+            }
+        };
+        let threads: usize = match self.port_scan_threads.trim().parse::<usize>() {
+            Ok(n) if (1..=1024).contains(&n) => n,
+            _ => {
+                self.toast("线程数请输入 1-1024 之间的整数", Tone::Warning);
+                return;
+            }
+        };
+        let ip = self.port_scan_ip.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.rescan_cancel = Some(Arc::clone(&cancel));
+        self.rescan_canceled = false;
+        self.port_scan_close_req = true;
+        self.rescanning_ip = ip.clone();
+        self.status_msg = format!(
+            "正在扫描 {ip} 端口（{} 个端口，{threads} 线程）…",
+            ports.len()
+        );
+        Engine::rescan_single(
+            ip,
+            ports,
+            threads,
+            self.cfg.clone(),
+            self.ifaces.clone(),
+            cancel,
             self.scan_tx.clone(),
             waker,
         );
@@ -488,17 +592,24 @@ impl IpScanApp {
                 }
                 ScanEvent::RescanDone(mut h) => {
                     self.rescanning_ip.clear();
+                    self.rescan_cancel = None;
+                    let canceled = std::mem::take(&mut self.rescan_canceled);
                     self.attach_note(&mut h);
                     let ip = h.ip.clone();
                     let alive = h.alive;
                     let pc = h.ports.len();
                     self.hosts_by_ip.insert(ip.clone(), h);
                     hosts_dirty = true;
-                    self.status_msg = format!(
-                        "复扫完成：{ip}（{}，{pc} 个开放端口）",
-                        if alive { "在线" } else { "离线" }
-                    );
-                    self.toast(self.status_msg.clone(), Tone::Success);
+                    if canceled {
+                        self.status_msg = format!("已停止扫描 {ip}（已发现 {pc} 个开放端口）");
+                        self.toast(self.status_msg.clone(), Tone::Warning);
+                    } else {
+                        self.status_msg = format!(
+                            "复扫完成：{ip}（{}，{pc} 个开放端口）",
+                            if alive { "在线" } else { "离线" }
+                        );
+                        self.toast(self.status_msg.clone(), Tone::Success);
+                    }
                 }
             }
         }
@@ -858,6 +969,15 @@ impl IpScanApp {
                     .cloned()
                     .unwrap_or_else(|| self.cfg.ssh_user.clone());
             }
+            "wol" => {
+                self.port_modal_title = format!("WOL 唤醒端口 · {ip}");
+                self.port_modal_default = 9;
+                self.port_modal_value = self
+                    .quick_ports
+                    .get(&format!("{ip}_wol_duankou"))
+                    .cloned()
+                    .unwrap_or_else(|| "9".into());
+            }
             _ => {
                 self.port_modal_title = format!("Telnet 自定义端口 · {ip}");
                 self.port_modal_default = 23;
@@ -903,6 +1023,27 @@ impl IpScanApp {
                     self.toast(format!("启动 SSH 失败: {e}"), Tone::Danger);
                 } else {
                     self.toast(format!("已发起 SSH {user}@{ip}:{port}"), Tone::Success);
+                }
+            }
+            "wol" => {
+                self.quick_ports
+                    .insert(format!("{ip}_wol_duankou"), port.to_string());
+                let _ = self.store.save_quick_ports(&self.quick_ports);
+                let mac = self
+                    .hosts_by_ip
+                    .get(&ip)
+                    .map(|h| h.mac.clone())
+                    .unwrap_or_default();
+                if mac.is_empty() {
+                    self.toast("该主机没有可用的 MAC 地址", Tone::Warning);
+                } else {
+                    let bc = network::broadcast_for_ip(&ip, &self.ifaces);
+                    match actions::send_wol(&mac, &bc, port) {
+                        Ok(()) => {
+                            self.toast(format!("已发送 WOL → {mac}（端口 {port}）"), Tone::Success)
+                        }
+                        Err(e) => self.toast(e, Tone::Danger),
+                    }
                 }
             }
             _ => {
@@ -1003,6 +1144,13 @@ impl IpScanApp {
 
 impl App for IpScanApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        if self.hide_requested {
+            self.hide_requested = false;
+            ui.hide_window();
+            network::trim_memory();
+            return;
+        }
+
         self.drain_events();
 
         if self.appearance_dirty {
@@ -1025,6 +1173,18 @@ impl App for IpScanApp {
         if self.port_modal_close_req {
             self.port_modal_close_req = false;
             ui.close_dialog("port_modal");
+        }
+        if self.del_snap_open_req {
+            self.del_snap_open_req = false;
+            ui.open_dialog("del_snapshot_confirm");
+        }
+        if self.port_scan_open_req {
+            self.port_scan_open_req = false;
+            ui.open_dialog("port_scan_modal");
+        }
+        if self.port_scan_close_req {
+            self.port_scan_close_req = false;
+            ui.close_dialog("port_scan_modal");
         }
 
         let pal = Palette::from_theme(&ui.theme());
@@ -1049,6 +1209,8 @@ impl App for IpScanApp {
             });
 
         views::build_port_modal(self, ui, pal);
+        views::build_delete_snapshot_dialog(self, ui);
+        views::build_port_scan_modal(self, ui, pal);
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {
@@ -1057,12 +1219,6 @@ impl App for IpScanApp {
             let (tx, rx) = mpsc::channel();
             self.tray_handle = Some(crate::win::init_tray_and_wake(tx, app.waker()));
             self.tray_rx = Some(rx);
-        }
-
-        if self.hide_requested {
-            self.hide_requested = false;
-            app.hide_window(Window::MAIN);
-            network::trim_memory();
         }
 
         #[cfg(windows)]

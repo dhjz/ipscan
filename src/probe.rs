@@ -462,7 +462,12 @@ fn parse_http_response(r: &mut impl Read, res: &mut PortResult, is_tls: bool) ->
     }
 
     if let Some(title) = extract_html_title(body) {
-        res.http_title = truncate(&title, 90);
+        if res.http_code == 400 && title.to_ascii_lowercase().contains("sent to https port") {
+            res.service = "https".into();
+        }
+        if res.http_code < 400 {
+            res.http_title = truncate(&title, 90);
+        }
     }
 
     let mut sum = Vec::new();
