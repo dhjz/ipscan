@@ -1,6 +1,6 @@
 [package]
 name = "ipscan"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.89"
 description = "IPScan · 原生局域网 IP 与端口扫描器（Rust + CPUI 0.4.3，纯 CPU 渲染，Apple 风格）"
