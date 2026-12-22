@@ -953,30 +953,24 @@ fn build_inspector_card(app: &mut IpScanApp, ui: &mut Ui<'_>, pal: Palette) {
 
                 // Grouped metadata section
                 inspector_section(ui, pal, "设备信息", |ui| {
-                    meta_row(ui, pal, "主机名", if host.hostname.is_empty() { "—" } else { &host.hostname });
-                    meta_row(
-                        ui,
-                        pal,
-                        "发现方式",
-                        if host.discovery_via == "LOCAL" {
-                            "LOCAL (本机)"
-                        } else if host.discovery_via.is_empty() {
-                            "—"
-                        } else {
-                            &host.discovery_via
-                        },
-                    );
-                    meta_row(
-                        ui,
-                        pal,
-                        "延迟",
-                        &if host.latency_ms > 0.0 {
-                            format!("{:.2} ms", host.latency_ms)
-                        } else {
-                            "—".into()
-                        },
-                    );
-                    meta_row(ui, pal, "MAC 地址", if host.mac.is_empty() { "—" } else { &host.mac });
+                    let hostname = if host.hostname.is_empty() { "—" } else { &host.hostname };
+                    let latency = if host.latency_ms > 0.0 {
+                        format!("{:.2} ms", host.latency_ms)
+                    } else {
+                        "—".into()
+                    };
+                    let discovery = if host.discovery_via == "LOCAL" {
+                        "LOCAL (本机)"
+                    } else if host.discovery_via.is_empty() {
+                        "—"
+                    } else {
+                        &host.discovery_via
+                    };
+                    let mac = if host.mac.is_empty() { "—" } else { &host.mac };
+
+                    meta_row(ui, pal, "主机名", hostname);
+                    meta_pair_row(ui, pal, ("发现方式", discovery), Some(("延迟", &latency)));
+                    meta_row(ui, pal, "MAC 地址", mac);
                     if !host.vendor.is_empty() || !host.category.is_empty() {
                         meta_row(
                             ui,
@@ -1293,16 +1287,31 @@ fn inspector_section_with_action(
 }
 
 fn meta_row(ui: &mut Ui<'_>, pal: Palette, k: &str, v: &str) {
-    ui.row().w_fill().gap(8).items_center().children(|ui| {
+    ui.row().w_fill().gap(6).items_center().children(|ui| {
         ui.text(k)
             .text_size(11.5)
-            .text_color(pal.text_tertiary)
-            .w(74);
+            .text_color(pal.text_tertiary);
         ui.text(v)
             .text_size(12)
             .tabular_nums(true)
             .text_color(pal.text_primary)
             .truncate();
+    });
+}
+
+fn meta_pair_row(
+    ui: &mut Ui<'_>,
+    pal: Palette,
+    left: (&str, &str),
+    right: Option<(&str, &str)>,
+) {
+    ui.row().w_fill().gap(10).items_center().children(|ui| {
+        meta_row(ui, pal, left.0, left.1);
+        if let Some((rk, rv)) = right {
+            meta_row(ui, pal, rk, rv);
+        } else {
+            ui.row().w_fill().children(|_| {});
+        }
     });
 }
 
